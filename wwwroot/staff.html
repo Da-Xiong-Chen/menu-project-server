@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>店家訂單</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #faf6ef; color: #2b2418; font: 16px/1.7 "Noto Sans TC", "Microsoft JhengHei", system-ui, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 32px 20px 60px; }
+  h1 { margin: 0 0 20px; font-size: 28px; }
+  h2 { margin: 0; font-size: 20px; }
+  form, .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 20px; }
+  input, select, button { min-height: 42px; padding: 0 14px; border: 1px solid #cdbb9d; border-radius: 8px; background: #fff; color: inherit; font: inherit; }
+  button { cursor: pointer; }
+  button.main { border-color: #8f5518; background: #8f5518; color: #fff; }
+  :focus-visible { outline: 3px solid #c98a3f; outline-offset: 2px; }
+  #orders { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+  article { padding: 18px 20px; border: 1px solid #e6dac7; border-radius: 12px; background: #fff; }
+  article header { display: flex; justify-content: space-between; gap: 10px; }
+  article ul { margin: 10px 0; padding: 0; list-style: none; }
+  article li { display: flex; justify-content: space-between; gap: 12px; }
+  .muted { color: #6f6350; font-size: 14px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  #message { color: #a3301c; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>店家訂單</h1>
+  <form id="login">
+    <label for="key">管理碼</label>
+    <input id="key" type="password" autocomplete="off" required>
+    <button class="main">查看訂單</button>
+  </form>
+  <div class="bar" id="bar" hidden>
+    <label for="filter">顯示</label>
+    <select id="filter">
+      <option value="">全部訂單</option>
+      <option value="Pending">待處理</option>
+      <option value="Preparing">製作中</option>
+      <option value="Completed">已完成</option>
+      <option value="Cancelled">已取消</option>
+    </select>
+    <span class="muted">每 5 秒自動更新</span>
+  </div>
+  <p id="message" role="alert"></p>
+  <div id="orders"></div>
+</main>
+<script>
+const names = { Pending: '待處理', Preparing: '製作中', Completed: '已完成', Cancelled: '已取消' };
+const next = { Pending: ['Preparing', 'Cancelled'], Preparing: ['Completed', 'Cancelled'], Completed: [], Cancelled: [] };
+const labels = { Preparing: '開始製作', Completed: '完成', Cancelled: '取消訂單' };
+const $ = (id) => document.getElementById(id);
+let key = '', timer, last = '';
+
+// 一律用 textContent 放資料，避免內容被當成 HTML 執行
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+
+async function call(path, options = {}) {
+  const r = await fetch('/api/staff' + path, { ...options, headers: { 'Content-Type': 'application/json', 'X-Staff-Key': key } });
+  const data = await r.json();
+  if (!r.ok) throw Object.assign(new Error(data.error || '操作失敗'), { status: r.status });
+  return data;
+}
+
+function draw(orders) {
+  const text = JSON.stringify(orders);
+  if (text === last) return;
+  last = text;
+  $('orders').replaceChildren(...orders.map((o) => {
+    const card = el('article'), head = el('header'), list = el('ul'), actions = el('div', null, 'actions');
+    head.append(el('h2', `第 ${o.tableNumber} 桌`), el('strong', names[o.status]));
+    o.lines.forEach((l) => { const li = el('li'); li.append(el('span', l.name), el('span', `× ${l.quantity}`)); list.append(li); });
+    next[o.status].forEach((s) => {
+      const b = el('button', labels[s], s === 'Cancelled' ? '' : 'main');
+      b.onclick = async () => { b.disabled = true; try { await call(`/orders/${o.id}`, { method: 'PATCH', body: JSON.stringify({ status: s }) }); } catch (e) { $('message').textContent = e.message; } load(); };
+      actions.append(b);
+    });
+    card.append(head, el('div', `訂單 ${o.id}・${new Date(o.createdAt).toLocaleString('zh-TW')}`, 'muted'), list,
+      el('strong', `合計 $${o.total}`), el('span', o.discount ? `（已折 $${o.discount}）` : '', 'muted'), actions);
+    return card;
+  }));
+  if (!orders.length) $('orders').append(el('p', '目前沒有訂單。', 'muted'));
+}
+
+async function load() {
+  clearTimeout(timer);
+  const filter = $('filter').value;
+  try {
+    const orders = await call('/orders' + (filter ? `?status=${filter}` : ''));
+    if (filter !== $('filter').value) return;
+    draw(orders);
+    $('message').textContent = '';
+    $('login').hidden = true;
+    $('bar').hidden = false;
+  } catch (e) {
+    $('message').textContent = e.status ? e.message : '連不到後端，稍後會自動重試。';
+    if (e.status === 401) { $('login').hidden = false; $('bar').hidden = true; $('orders').replaceChildren(); last = ''; return; }
+  }
+  clearTimeout(timer);
+  timer = setTimeout(load, 5000);
+}
+
+$('login').onsubmit = (e) => { e.preventDefault(); key = $('key').value.trim(); load(); };
+$('filter').onchange = load;
+</script>
+</body>
+</html>
