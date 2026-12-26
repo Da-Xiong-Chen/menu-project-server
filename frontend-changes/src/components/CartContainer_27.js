@@ -7,6 +7,7 @@ import { useLocation } from 'react-router-dom';
 // import data from '../data';
 
 import { useGlobalContext_xx } from '../pages/order/Context_27';
+import '../pages/order/cart-bar.css';
 
 const CartContainer = () => {
 
@@ -20,7 +21,7 @@ const CartContainer = () => {
   // const [cart, setCart] = useState(data);
   // const [total, setTotal] = useState(0);
   // const [amount, setAmount] = useState(0);
-  const {cart, total, order, submitting, error, submitOrder } = useGlobalContext_xx();
+  const {cart, total, amount, order, submitting, error, submitOrder } = useGlobalContext_xx();
 
   // 後端建立訂單後，顯示訂單編號與後端算出的金額
   if (order) {
@@ -72,20 +73,14 @@ const CartContainer = () => {
         })}
       </div>
       {/* cart footer */}
-      <footer>
+      <footer className='cart-bar'>
         <hr />
-        <div className='cart-total'>
-          <h4>
-            目前金額: <span>${total}</span>
-          </h4>
-          
-        </div>
         <div className='cart-total2'>
           <h4>
-            total <span>${total}</span>
+            <span>total <span className='cart-count'>（{amount} 份）</span></span> <span>${total}</span>
           </h4>
         </div>
-        {error && <h4 role='alert'>{error}</h4>}
+        {error && <h4 role='alert' className='cart-error'>{error}</h4>}
         <button className='btn clear-btn' disabled={submitting} onClick={() => submitOrder(inputValue)}>
           {submitting ? '送出中…' : '送出'}
         </button>
