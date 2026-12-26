@@ -1,55 +1,55 @@
-using System.Globalization;
-using Microsoft.Data.Sqlite;
+using Npgsql;
 
 namespace OrderingApi;
 
-/// <summary>建立、查詢與更新訂單，資料保存在 SQLite（Data/ordering.db）。</summary>
-public class OrderService
+/// <summary>建立、查詢與更新訂單，資料保存在 PostgreSQL。</summary>
+public class OrderService(MenuService menu, NpgsqlDataSource database)
 {
     public const int MaxTable = 100;
     public const int MaxQuantity = 20;
     private const int DiscountThreshold = 260;
     private const int DiscountAmount = 15;
 
-    private readonly MenuService _menu;
-    private readonly string _connectionString;
-
-    public OrderService(MenuService menu, IWebHostEnvironment env)
+    /// <summary>第一次啟動時建立資料表。資料庫還沒準備好時會等待，最多約一分鐘。</summary>
+    public async Task InitializeAsync()
     {
-        _menu = menu;
-        _connectionString = new SqliteConnectionStringBuilder
+        for (var attempt = 1; ; attempt++)
         {
-            DataSource = Path.Combine(env.ContentRootPath, "Data", "ordering.db"),
-            ForeignKeys = true
-        }.ToString();
-
-        // 第一次啟動時建立資料表
-        using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            CREATE TABLE IF NOT EXISTS Orders (
-                Id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                TableNumber   INTEGER NOT NULL,
-                OriginalTotal INTEGER NOT NULL,
-                Discount      INTEGER NOT NULL,
-                Total         INTEGER NOT NULL,
-                Status        TEXT    NOT NULL,
-                CreatedAt     TEXT    NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS OrderLines (
-                OrderId    INTEGER NOT NULL REFERENCES Orders(Id),
-                MenuItemId INTEGER NOT NULL,
-                Name       TEXT    NOT NULL,
-                UnitPrice  INTEGER NOT NULL,
-                Quantity   INTEGER NOT NULL,
-                PRIMARY KEY (OrderId, MenuItemId)
-            );
-            """;
-        command.ExecuteNonQuery();
+            try
+            {
+                await using var command = database.CreateCommand("""
+                    CREATE TABLE IF NOT EXISTS orders (
+                        id             integer     GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                        table_number   integer     NOT NULL CHECK (table_number > 0),
+                        original_total integer     NOT NULL,
+                        discount       integer     NOT NULL,
+                        total          integer     NOT NULL CHECK (total = original_total - discount),
+                        status         text        NOT NULL CHECK (status IN ('Pending', 'Preparing', 'Completed', 'Cancelled')),
+                        created_at     timestamptz NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS order_lines (
+                        order_id     integer NOT NULL REFERENCES orders (id) ON DELETE CASCADE,
+                        menu_item_id integer NOT NULL,
+                        name         text    NOT NULL,
+                        unit_price   integer NOT NULL,
+                        quantity     integer NOT NULL CHECK (quantity > 0),
+                        PRIMARY KEY (order_id, menu_item_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS orders_status_idx ON orders (status, id DESC);
+                    """);
+                await command.ExecuteNonQueryAsync();
+                return;
+            }
+            // 連不上，或資料庫正在啟動
+            catch (NpgsqlException error) when (attempt < 30 && error.IsTransient)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2));
+            }
+        }
     }
 
     /// <summary>檢查內容並建立訂單；有問題時回傳錯誤訊息。</summary>
-    public (Order? Order, string? Error) Create(CreateOrderRequest request)
+    public async Task<(Order? Order, string? Error)> CreateAsync(CreateOrderRequest request)
     {
         if (request.TableNumber is < 1 or > MaxTable)
             return (null, $"桌號請輸入 1 到 {MaxTable}。");
@@ -64,7 +64,7 @@ public class OrderService
         var lines = new List<OrderLine>();
         foreach (var group in request.Items.GroupBy(item => item.MenuItemId))
         {
-            if (_menu.Find(group.Key) is not { } menuItem)
+            if (menu.Find(group.Key) is not { } menuItem)
                 return (null, $"找不到編號 {group.Key} 的餐點。");
 
             var quantity = group.Sum(item => (long)item.Quantity);
@@ -76,104 +76,108 @@ public class OrderService
 
         var originalTotal = lines.Sum(line => line.Subtotal);
         var discount = originalTotal >= DiscountThreshold ? DiscountAmount : 0;
-
         var total = originalTotal - discount;
-        var createdAt = DateTimeOffset.Now;
 
         // 訂單與明細放在同一個交易，要嘛全部寫入，要嘛都不寫入
-        using var connection = Open();
-        using var transaction = connection.BeginTransaction();
+        await using var connection = await database.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
 
-        using var insertOrder = connection.CreateCommand();
-        insertOrder.Transaction = transaction;
-        insertOrder.CommandText = """
-            INSERT INTO Orders (TableNumber, OriginalTotal, Discount, Total, Status, CreatedAt)
-            VALUES ($table, $original, $discount, $total, $status, $createdAt);
-            SELECT last_insert_rowid();
-            """;
-        insertOrder.Parameters.AddWithValue("$table", request.TableNumber);
-        insertOrder.Parameters.AddWithValue("$original", originalTotal);
-        insertOrder.Parameters.AddWithValue("$discount", discount);
-        insertOrder.Parameters.AddWithValue("$total", total);
-        insertOrder.Parameters.AddWithValue("$status", nameof(OrderStatus.Pending));
-        insertOrder.Parameters.AddWithValue("$createdAt", createdAt.ToString("O", CultureInfo.InvariantCulture));
-        var id = Convert.ToInt32(insertOrder.ExecuteScalar());
-
-        foreach (var line in lines)
+        int id;
+        DateTimeOffset createdAt;
+        await using (var insertOrder = new NpgsqlCommand("""
+            INSERT INTO orders (table_number, original_total, discount, total, status, created_at)
+            VALUES ($1, $2, $3, $4, $5, now())
+            RETURNING id, created_at;
+            """, connection, transaction))
         {
-            using var insertLine = connection.CreateCommand();
-            insertLine.Transaction = transaction;
-            insertLine.CommandText = """
-                INSERT INTO OrderLines (OrderId, MenuItemId, Name, UnitPrice, Quantity)
-                VALUES ($order, $item, $name, $price, $quantity);
-                """;
-            insertLine.Parameters.AddWithValue("$order", id);
-            insertLine.Parameters.AddWithValue("$item", line.MenuItemId);
-            insertLine.Parameters.AddWithValue("$name", line.Name);
-            insertLine.Parameters.AddWithValue("$price", line.UnitPrice);
-            insertLine.Parameters.AddWithValue("$quantity", line.Quantity);
-            insertLine.ExecuteNonQuery();
+            insertOrder.Parameters.Add(new() { Value = request.TableNumber });
+            insertOrder.Parameters.Add(new() { Value = originalTotal });
+            insertOrder.Parameters.Add(new() { Value = discount });
+            insertOrder.Parameters.Add(new() { Value = total });
+            insertOrder.Parameters.Add(new() { Value = nameof(OrderStatus.Pending) });
+            await using var reader = await insertOrder.ExecuteReaderAsync();
+            await reader.ReadAsync();
+            id = reader.GetInt32(0);
+            createdAt = reader.GetFieldValue<DateTimeOffset>(1);
         }
 
-        transaction.Commit();
+        // 所有明細用一次來回寫入
+        await using (var batch = new NpgsqlBatch(connection, transaction))
+        {
+            foreach (var line in lines)
+            {
+                batch.BatchCommands.Add(new NpgsqlBatchCommand("""
+                    INSERT INTO order_lines (order_id, menu_item_id, name, unit_price, quantity)
+                    VALUES ($1, $2, $3, $4, $5);
+                    """)
+                {
+                    Parameters =
+                    {
+                        new() { Value = id },
+                        new() { Value = line.MenuItemId },
+                        new() { Value = line.Name },
+                        new() { Value = line.UnitPrice },
+                        new() { Value = line.Quantity }
+                    }
+                });
+            }
+            await batch.ExecuteNonQueryAsync();
+        }
+
+        await transaction.CommitAsync();
         return (new Order(id, request.TableNumber, lines, originalTotal, discount, total, OrderStatus.Pending, createdAt), null);
     }
 
-    /// <summary>最新的訂單排在最前面。</summary>
-    public List<Order> List(OrderStatus? status) =>
-        status is null
-            ? Read("", null)
-            : Read("WHERE o.Status = $value", status.Value.ToString());
-
-    public Order? UpdateStatus(int id, OrderStatus status)
+    /// <summary>清空所有訂單並從 1 號重新編號（線上展示版每天執行一次）。</summary>
+    public async Task ClearAsync()
     {
-        using (var connection = Open())
-        using (var command = connection.CreateCommand())
+        await using var command = database.CreateCommand("TRUNCATE orders, order_lines RESTART IDENTITY;");
+        await command.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>最新的訂單排在最前面。</summary>
+    public Task<List<Order>> ListAsync(OrderStatus? status) =>
+        status is null
+            ? ReadAsync("", null)
+            : ReadAsync("WHERE o.status = $1", status.Value.ToString());
+
+    public async Task<Order?> UpdateStatusAsync(int id, OrderStatus status)
+    {
+        await using (var command = database.CreateCommand("UPDATE orders SET status = $1 WHERE id = $2;"))
         {
-            command.CommandText = "UPDATE Orders SET Status = $status WHERE Id = $id;";
-            command.Parameters.AddWithValue("$status", status.ToString());
-            command.Parameters.AddWithValue("$id", id);
-            if (command.ExecuteNonQuery() == 0) return null;
+            command.Parameters.Add(new() { Value = status.ToString() });
+            command.Parameters.Add(new() { Value = id });
+            if (await command.ExecuteNonQueryAsync() == 0) return null;
         }
 
-        return Read("WHERE o.Id = $value", id).Single();
+        return (await ReadAsync("WHERE o.id = $1", id)).SingleOrDefault();
     }
 
     // where 只使用上面寫好的固定條件，外部傳入的值一律走參數
-    private List<Order> Read(string where, object? value)
+    private async Task<List<Order>> ReadAsync(string where, object? value)
     {
-        using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = $"""
-            SELECT o.Id, o.TableNumber, o.OriginalTotal, o.Discount, o.Total, o.Status, o.CreatedAt,
-                   l.MenuItemId, l.Name, l.UnitPrice, l.Quantity
-            FROM Orders o
-            JOIN OrderLines l ON l.OrderId = o.Id
+        await using var command = database.CreateCommand($"""
+            SELECT o.id, o.table_number, o.original_total, o.discount, o.total, o.status, o.created_at,
+                   l.menu_item_id, l.name, l.unit_price, l.quantity
+            FROM orders o
+            JOIN order_lines l ON l.order_id = o.id
             {where}
-            ORDER BY o.Id DESC, l.MenuItemId;
-            """;
-        if (value is not null) command.Parameters.AddWithValue("$value", value);
+            ORDER BY o.id DESC, l.menu_item_id;
+            """);
+        if (value is not null) command.Parameters.Add(new() { Value = value });
 
         var orders = new List<Order>();
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
         {
             var id = reader.GetInt32(0);
             if (orders.Count == 0 || orders[^1].Id != id)
                 orders.Add(new Order(id, reader.GetInt32(1), [], reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4),
-                    Enum.Parse<OrderStatus>(reader.GetString(5)),
-                    DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture)));
+                    Enum.Parse<OrderStatus>(reader.GetString(5)), reader.GetFieldValue<DateTimeOffset>(6)));
 
             orders[^1].Lines.Add(new OrderLine(reader.GetInt32(7), reader.GetString(8), reader.GetInt32(9), reader.GetInt32(10)));
         }
 
         return orders;
-    }
-
-    private SqliteConnection Open()
-    {
-        var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        return connection;
     }
 }

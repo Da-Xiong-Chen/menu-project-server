@@ -1,0 +1,30 @@
+# 本機執行用：docker compose up --build
+# 資料庫只開在這台電腦（127.0.0.1）。正式部署請改掉預設密碼。
+name: menu-project-server
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ordering
+      POSTGRES_DB: ordering
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ordering-local}
+    ports: ["127.0.0.1:5434:5432"]
+    volumes: ["db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ordering"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  web:
+    build: .
+    depends_on: {db: {condition: service_healthy}}
+    ports: ["127.0.0.1:5080:8080"]
+    environment:
+      URLS: http://0.0.0.0:8080
+      Staff__Key: ${STAFF_KEY:-}
+      ConnectionStrings__Default: "Host=db;Database=ordering;Username=ordering;Password=${POSTGRES_PASSWORD:-ordering-local};Maximum Pool Size=30"
+
+volumes:
+  db-data:

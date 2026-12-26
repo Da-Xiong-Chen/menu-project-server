@@ -4,27 +4,29 @@
 
 ## 執行
 
-需要 .NET 10 SDK，第一次執行時要連上網路，會自動下載 SQLite 套件。在這個資料夾開啟 PowerShell：
+需要 [Docker Desktop](https://www.docker.com/products/docker-desktop/)，網站和 PostgreSQL 會一起啟動：
 
 ```powershell
-dotnet run
+docker compose up --build
 ```
 
 - 點餐頁：<http://localhost:5080/>
 - 店家頁：<http://localhost:5080/staff.html>
-- 管理碼會顯示在 PowerShell 視窗裡，每次啟動都會換一組。
+- 管理碼會顯示在視窗的 `web` 訊息裡，每次啟動都會換一組。
 
 想固定管理碼，啟動前先設定（請勿把管理碼寫進 GitHub）：
 
 ```powershell
-$env:Staff__Key = '自己取一組'
-dotnet run
+$env:STAFF_KEY = '自己取一組'
+docker compose up --build
 ```
 
-同一個 Wi-Fi 的手機要連線時，改用下面的指令，再用手機開 `http://電腦的IP:5080/`。Windows 可能會詢問是否允許防火牆連線。
+想直接從原始碼執行時，另外需要 .NET 10 SDK：
 
 ```powershell
-dotnet run --urls http://0.0.0.0:5080
+docker compose up -d --wait db
+$env:ConnectionStrings__Default = 'Host=127.0.0.1;Port=5434;Database=ordering;Username=ordering;Password=ordering-local'
+dotnet run
 ```
 
 ## 檔案
@@ -33,10 +35,11 @@ dotnet run --urls http://0.0.0.0:5080
 | --- | --- |
 | `Program.cs` | API 路由與管理碼檢查 |
 | `MenuService.cs` | 讀取菜單、分類與搜尋 |
-| `OrderService.cs` | 檢查訂單、計算金額、保存 |
+| `OrderService.cs` | 檢查訂單、計算金額、寫入 PostgreSQL |
+| `DailyReset.cs` | 線上展示版每天清空訂單，設定 `DailyReset=true` 才啟用 |
 | `Models.cs` | 資料格式 |
 | `Data/menu.json` | 菜單，改完重新啟動即可 |
-| `Data/ordering.db` | SQLite 訂單資料庫，第一次啟動時自動建立 |
+| `docker-compose.yml` | 網站與 PostgreSQL 17 的啟動設定，資料表在第一次啟動時自動建立 |
 | `frontend-changes/` | 對 [`menu-project-client`](https://github.com/Da-Xiong-Chen/menu-project-client) 修改過的原始檔 |
 
 新增或改價時，前端 `src/pages/order/data.js` 也要一起改，因為點餐頁的品項列表仍寫在前端。
@@ -60,4 +63,4 @@ dotnet run --urls http://0.0.0.0:5080
 
 ## 目前的範圍
 
-學習展示用，以 AI 協作完成。訂單存在本機的 SQLite，適合單機使用；沒有線上付款，桌號由顧客自行輸入。
+學習展示用，以 AI 協作完成。訂單存在 PostgreSQL，訂單與明細在同一個交易寫入；同一位訪客每分鐘最多送 10 筆。沒有線上付款，桌號由顧客自行輸入。
